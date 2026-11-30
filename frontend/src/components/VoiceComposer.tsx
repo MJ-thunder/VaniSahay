@@ -3,75 +3,139 @@ import {
   useRef,
   useState,
   useEffect,
-  type FormEvent
-} from 'react';
+  type FormEvent,
+} from "react";
 
 import {
   Mic,
   MicOff,
-  Plus
-} from 'lucide-react';
+  Plus,
+} from "lucide-react";
 
-import { Button } from '@/components/ui/button';
-import { API, request, speak } from '@/lib/api';
+import { Button } from "@/components/ui/button";
 
+import {
+  request,
+  speak,
+} from "@/lib/api";
+
+
+// ==================================================
+// VOICE COMPOSER
+// ==================================================
 
 export function VoiceComposer({
-  onProcessed
+  onProcessed,
 }: {
-  onProcessed: () => Promise<void>
+  onProcessed: () => Promise<void>;
 }) {
 
-  const [text, setText] = useState('');
-  const [reply, setReply] = useState('');
-  const [error, setError] = useState('');
+  const [text, setText] = useState("");
+  const [reply, setReply] = useState("");
+  const [error, setError] = useState("");
+
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
 
-  const recorder = useRef<MediaRecorder | null>(null);
-  const stream = useRef<MediaStream | null>(null);
+  const recorder =
+    useRef<MediaRecorder | null>(null);
+
+  const stream =
+    useRef<MediaStream | null>(null);
+
   const pending = useRef(false);
 
   const timer =
     useRef<ReturnType<typeof setTimeout> | null>(null);
 
 
-  useEffect(() => () => {
+  // ==================================================
+  // CLEANUP
+  // ==================================================
 
-    if (timer.current) {
-      clearTimeout(timer.current);
-    }
+  useEffect(() => {
 
-    if (recorder.current) {
-      recorder.current.onstop = null;
-    }
+    return () => {
 
-    stream.current?.getTracks().forEach(
-      t => t.stop()
-    );
+      if (timer.current) {
+
+        clearTimeout(timer.current);
+
+      }
+
+      if (recorder.current) {
+
+        recorder.current.onstop = null;
+
+        if (recorder.current.state !== "inactive") {
+
+          recorder.current.stop();
+
+        }
+
+      }
+
+      stream.current?.getTracks().forEach(
+        track => track.stop()
+      );
+
+    };
 
   }, []);
 
 
+  // ==================================================
+  // SEND INPUT TO BACKEND
+  // ==================================================
+
   async function submit(form: FormData) {
 
+    // Get time zone directly from Chrome
+
+    const browserTimezone =
+      Intl.DateTimeFormat()
+        .resolvedOptions()
+        .timeZone || "Asia/Kolkata";
+
+    form.set(
+      "browser_timezone",
+      browserTimezone
+    );
+
+
     setBusy(true);
-    setError('');
-    setReply('');
+    setError("");
+    setReply("");
 
     try {
 
       const result = await request<{
-        reply: string
-      }>('/process', {
-        method: 'POST',
-        body: form
+        reply: string;
+      }>("/process", {
+
+        method: "POST",
+
+        body: form,
+
       });
 
-      setReply(result.reply);
-      setText('');
 
-      speak(result.reply, setError);
+      // Display assistant response
+
+      setReply(result.reply);
+
+      setText("");
+
+
+      // Speak using preferred voice from api.ts
+
+      speak(
+        result.reply,
+        setError
+      );
+
+
+      // Refresh tasks, reminders and chat history
 
       await onProcessed();
 
@@ -80,30 +144,42 @@ export function VoiceComposer({
       setError(
         e instanceof Error
           ? e.message
-          : 'Request failed'
+          : "Request failed"
       );
 
     } finally {
 
       setBusy(false);
+
     }
+
   }
 
 
+  // ==================================================
+  // MICROPHONE RECORDING
+  // ==================================================
+
   async function toggle() {
 
-    if (recorder.current?.state === 'recording') {
+    // Stop recording and submit audio
+
+    if (
+      recorder.current?.state === "recording"
+    ) {
 
       recorder.current.stop();
+
       return;
+
     }
 
     if (pending.current || busy) return;
 
     pending.current = true;
 
-    setError('');
-    setReply('');
+    setError("");
+    setReply("");
 
     try {
 
@@ -111,25 +187,40 @@ export function VoiceComposer({
         !navigator.mediaDevices?.getUserMedia ||
         !window.MediaRecorder
       ) {
+
         throw new Error(
-          'Microphone unavailable. Use localhost or HTTPS.'
+          "Microphone unavailable. Use localhost or HTTPS."
         );
+
       }
+
+
+      // Request microphone access
 
       const s =
         await navigator.mediaDevices.getUserMedia({
-          audio: true
+
+          audio: true,
+
         });
 
       stream.current = s;
 
+
+      // Choose supported audio format
+
       const mime = [
-        'audio/webm;codecs=opus',
-        'audio/mp4',
-        'audio/webm'
+
+        "audio/webm;codecs=opus",
+
+        "audio/mp4",
+
+        "audio/webm",
+
       ].find(
-        m => MediaRecorder.isTypeSupported(m)
+        type => MediaRecorder.isTypeSupported(type)
       );
+
 
       const r = new MediaRecorder(
         s,
@@ -140,79 +231,145 @@ export function VoiceComposer({
 
       const chunks: Blob[] = [];
 
-      r.ondataavailable = e => {
 
-        if (e.data.size) {
-          chunks.push(e.data);
+      // Collect recorded audio
+
+      r.ondataavailable = event => {
+
+        if (event.data.size) {
+
+          chunks.push(event.data);
+
         }
+
       };
 
+
+      // Handle microphone errors
+
+      r.onerror = () => {
+
+        if (timer.current) {
+
+          clearTimeout(timer.current);
+
+        }
+
+        r.onstop = null;
+
+        if (r.state !== "inactive") {
+
+          r.stop();
+
+        }
+
+        s.getTracks().forEach(
+          track => track.stop()
+        );
+
+        setRecording(false);
+
+        setError("Audio recording failed.");
+
+      };
+
+
+      // Send recorded audio after recording stops
 
       r.onstop = () => {
 
         if (timer.current) {
+
           clearTimeout(timer.current);
+
         }
 
         s.getTracks().forEach(
-          t => t.stop()
+          track => track.stop()
         );
 
         setRecording(false);
 
         const blob = new Blob(chunks, {
-          type: r.mimeType.split(';')[0]
+
+          type: r.mimeType.split(";")[0],
+
         });
+
 
         if (!blob.size) {
 
-          setError('No audio recorded');
+          setError("No audio recorded");
+
           return;
+
         }
 
         const form = new FormData();
 
         form.append(
-          'audio',
+
+          "audio",
+
           blob,
-          blob.type === 'audio/mp4'
-            ? 'voice.mp4'
-            : 'voice.webm'
+
+          blob.type === "audio/mp4"
+            ? "voice.mp4"
+            : "voice.webm"
+
         );
 
         void submit(form);
+
       };
+
+
+      // Start recording
 
       r.start();
 
       setRecording(true);
 
+
+      // Stop automatically after 60 seconds
+
       timer.current = setTimeout(() => {
 
-        if (r.state === 'recording') {
+        if (r.state === "recording") {
+
           r.stop();
+
         }
 
       }, 60000);
 
+
     } catch (e) {
 
       stream.current?.getTracks().forEach(
-        t => t.stop()
+        track => track.stop()
       );
+
+      setRecording(false);
 
       setError(
         e instanceof Error
           ? e.message
-          : 'Microphone unavailable'
+          : "Microphone unavailable"
       );
 
     } finally {
 
       pending.current = false;
+
     }
+
   }
 
+
+  // ==================================================
+  // TYPED MESSAGE
+  // ==================================================
 
   function send(e: FormEvent) {
 
@@ -226,11 +383,19 @@ export function VoiceComposer({
 
     const form = new FormData();
 
-    form.append('text', text.trim());
+    form.append(
+      "text",
+      text.trim()
+    );
 
     void submit(form);
+
   }
 
+
+  // ==================================================
+  // USER INTERFACE
+  // ==================================================
 
   return (
 
@@ -238,92 +403,165 @@ export function VoiceComposer({
 
       <div className="flex flex-col items-center text-center">
 
+        {/* Large microphone */}
+
         <Button
+
           type="button"
-          variant={recording ? 'voiceActive' : 'voice'}
+
+          variant={
+            recording
+              ? "voiceActive"
+              : "voice"
+          }
+
           disabled={busy}
+
           onClick={() => void toggle()}
+
           aria-label={
             recording
-              ? 'Stop voice input'
-              : 'Start voice input'
+              ? "Stop voice input"
+              : "Start voice input"
           }
+
           className="h-32 w-32 [&_svg]:size-14 sm:h-36 sm:w-36"
+
         >
-          {recording ? <MicOff /> : <Mic />}
+
+          {recording
+            ? <MicOff />
+            : <Mic />}
+
         </Button>
+
+
+        {/* Microphone status */}
 
         <p className="mt-4 text-sm font-medium text-primary">
 
           {busy
-            ? 'Processing…'
+
+            ? "Processing…"
+
             : recording
-              ? 'Listening — tap to send'
-              : 'Tap to speak a task, reminder or message'}
+
+              ? "Listening — tap to send"
+
+              : "Tap to speak a task, reminder or message"}
 
         </p>
 
+
+        {/* Assistant reply */}
+
         {reply && (
-          <p className="mt-3 text-sm" role="status">
+
+          <p
+            className="mt-3 text-sm"
+            role="status"
+          >
+
             {reply}
+
           </p>
+
         )}
 
       </div>
 
 
+      {/* Enable browser voice */}
+
       <button
+
         type="button"
-        onClick={() => speak("Voice enabled.", setError)}
+
+        onClick={() =>
+          speak("Voice enabled.", setError)
+        }
+
         className="mx-auto mt-3 block text-xs underline text-primary"
+
       >
+
         Test / enable voice
+
       </button>
 
 
+      {/* Typed message input */}
+
       <form
+
         onSubmit={send}
+
         className="mt-6 flex gap-3"
+
       >
 
         <input
+
           value={text}
-          onChange={e => setText(e.target.value)}
+
+          onChange={e =>
+            setText(e.target.value)
+          }
+
           disabled={busy || recording}
-          placeholder="e.g., Buy flowers before 20 Dec"
+
+          placeholder="e.g., Remind me to call tomorrow at 5 PM"
+
           aria-label="Message"
+
           className="h-12 min-w-0 flex-1 rounded-xl border border-input bg-background/70 px-4"
+
         />
 
+
         <Button
+
           type="submit"
+
           variant="gold"
-          disabled={busy || recording || !text.trim()}
+
+          disabled={
+            busy ||
+            recording ||
+            !text.trim()
+          }
+
         >
+
           <Plus />
+
           Send
+
         </Button>
 
       </form>
 
 
+      {/* Error messages */}
+
       {error && (
+
         <p
+
           role="alert"
+
           className="mt-3 text-sm text-primary"
+
         >
+
           {error}
+
         </p>
+
       )}
 
-
-      <a
-        className="mt-3 block text-center text-xs underline text-primary"
-        href={`${API}/api/calendar/connect`}
-      >
-        Connect Google Calendar
-      </a>
-
     </section>
+
   );
+
 }

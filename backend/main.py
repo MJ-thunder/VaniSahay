@@ -17,90 +17,147 @@ import gemini_service as gemini
 import calendar_service as calendar
 
 
-app = FastAPI(title='VaniSahay')
+# ==================================================
+# APPLICATION CONFIGURATION
+# ==================================================
+
+app = FastAPI(title="VaniSahay")
 
 ORIGIN = os.getenv(
-    'FRONTEND_ORIGIN',
-    'http://localhost:5173'
+    "FRONTEND_ORIGIN",
+    "http://localhost:5173"
+)
+
+CALENDAR_ENABLED = (
+    os.getenv("ENABLE_CALENDAR_SYNC", "false")
+    .strip()
+    .lower() == "true"
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[ORIGIN],
-    allow_methods=['GET', 'POST', 'PATCH', 'DELETE'],
-    allow_headers=['Content-Type']
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Content-Type"]
 )
 
 
-# Utility functions
+# ==================================================
+# UTILITY FUNCTIONS
+# ==================================================
 
 def uid():
     return uuid.uuid4().hex
 
 
-def now():
-    return datetime.now(
-        ZoneInfo(os.getenv('TZ', 'Asia/Kolkata'))
-    )
+def now(browser_timezone=None):
+
+    try:
+
+        timezone = ZoneInfo(
+            browser_timezone
+            or os.getenv("TZ", "Asia/Kolkata")
+        )
+
+    except (ValueError, KeyError):
+
+        timezone = ZoneInfo("Asia/Kolkata")
+
+    return datetime.now(timezone)
 
 
-# Health check
+# ==================================================
+# HEALTH CHECK
+# ==================================================
 
-@app.get('/api/health')
+@app.get("/api/health")
 def health():
+
     return {
-        'status': 'ok',
-        'gemini_configured': bool(os.getenv('GEMINI_API_KEY')),
-        'calendar_connected': calendar.TOKEN.exists()
+        "status": "ok",
+        "gemini_configured": bool(
+            os.getenv("GEMINI_API_KEY")
+        ),
+        "calendar_enabled": CALENDAR_ENABLED,
+        "calendar_connected": (
+            CALENDAR_ENABLED and calendar.TOKEN.exists()
+        )
     }
 
 
-# Google Calendar connection
+# ==================================================
+# OPTIONAL GOOGLE CALENDAR
+# ==================================================
 
-@app.get('/api/calendar/connect')
+@app.get("/api/calendar/connect")
 def connect():
+
+    if not CALENDAR_ENABLED:
+        raise HTTPException(
+            403,
+            "Google Calendar synchronization is disabled"
+        )
+
     try:
+
         return RedirectResponse(calendar.auth_url())
+
     except RuntimeError as e:
+
         raise HTTPException(400, str(e))
 
 
-@app.get('/api/calendar/callback')
+@app.get("/api/calendar/callback")
 def callback(code: str, state: str):
+
+    if not CALENDAR_ENABLED:
+        raise HTTPException(
+            403,
+            "Google Calendar synchronization is disabled"
+        )
+
     try:
+
         calendar.exchange(code, state)
+
         return RedirectResponse(ORIGIN)
+
     except RuntimeError as e:
+
         raise HTTPException(400, str(e))
 
 
-# Retrieve to-do list
+# ==================================================
+# RETRIEVE STORED DATA
+# ==================================================
 
-@app.get('/api/todos')
+@app.get("/api/todos")
 def todos():
-    return items('todo')
+
+    return items("todo")
 
 
-# Retrieve reminders
-
-@app.get('/api/reminders')
+@app.get("/api/reminders")
 def reminders():
-    return items('reminder')
+
+    return items("reminder")
 
 
-# Retrieve chat history
-
-@app.get('/api/chats')
+@app.get("/api/chats")
 def chats():
-    return items('history')
+
+    return items("history")
 
 
-# Process voice and text input
+# ==================================================
+# PROCESS VOICE AND TEXT INPUT
+# ==================================================
 
-@app.post('/api/process')
+@app.post("/api/process")
 def process(
-    text: str = Form(''),
-    audio: UploadFile | None = File(None)
+    text: str = Form(""),
+    audio: UploadFile | None = File(None),
+    browser_timezone: str = Form("")
 ):
 
     raw = (
@@ -109,40 +166,62 @@ def process(
     )
 
     if raw and len(raw) > 10 * 1024 * 1024:
-        raise HTTPException(413, 'Audio too large')
+
+        raise HTTPException(
+            413,
+            "Audio too large"
+        )
 
     if not text.strip() and not raw:
-        raise HTTPException(400, 'Speak or type something')
+
+        raise HTTPException(
+            400,
+            "Speak or type something"
+        )
 
     mime = (
-        (audio.content_type or '').split(';')[0]
-        if audio else ''
+        (audio.content_type or "").split(";")[0]
+        if audio else ""
     )
 
     supported_formats = {
-        'audio/webm',
-        'audio/wav',
-        'audio/mp4',
-        'audio/ogg',
-        'audio/mpeg'
+        "audio/webm",
+        "audio/wav",
+        "audio/mp4",
+        "audio/ogg",
+        "audio/mpeg"
     }
 
     if raw and mime not in supported_formats:
-        raise HTTPException(415, 'Unsupported audio format')
 
-    stamp = now()
-    source = 'voice' if raw else 'typed'
+        raise HTTPException(
+            415,
+            "Unsupported audio format"
+        )
 
-    history = list(reversed(items('history')[:8]))
+
+    # Current time in the browser's time zone
+
+    stamp = now(browser_timezone)
+
+    source = "voice" if raw else "typed"
+
+    history = list(
+        reversed(items("history")[:8])
+    )
 
     active_reminders = [
-        r for r in items('reminder')
-        if not r.get('completed')
+        r for r in items("reminder")
+        if not r.get("completed")
     ]
 
-    # Gemini classification
+
+    # ==================================================
+    # GEMINI CLASSIFICATION
+    # ==================================================
 
     try:
+
         result = gemini.classify(
             text,
             raw,
@@ -153,10 +232,11 @@ def process(
         )
 
     except Exception as e:
+
         raise HTTPException(
             502,
             str(e) if isinstance(e, RuntimeError)
-            else 'Gemini could not process input'
+            else "Gemini could not process input"
         )
 
     kind = result.kind
@@ -164,103 +244,130 @@ def process(
     task = None
     failed_delete_id = None
 
-    # Delete reminder using voice or text
 
-    if kind == 'delete_reminder':
+    # ==================================================
+    # VOICE-BASED REMINDER DELETION
+    # ==================================================
+
+    if kind == "delete_reminder":
 
         target_id = result.target_id
 
-        command = (result.transcript or text).strip()
+        command = (
+            result.transcript or text
+        ).strip()
 
         pattern = (
-            r'(?:please\s+)?'
-            r'(?:remove|delete|cancel)\s+'
-            r'(?:the|that|this|it|my)\s*'
-            r'(?:reminder|remainder)?[.!? ]*'
+            r"(?:please\s+)?"
+            r"(?:remove|delete|cancel)\s+"
+            r"(?:the|that|this|it|my)\s*"
+            r"(?:reminder|remainder)?[.!? ]*"
         )
 
-        # Resolve contextual commands:
-        # Remove the reminder
-        # Delete it
-        # Cancel that reminder
+        # Resolve contextual deletion commands
 
         if re.fullmatch(pattern, command, re.I):
 
-            recent = items('history')
+            recent = items("history")
+
             previous = recent[0] if recent else {}
 
             if (
-                previous.get('kind') == 'reminder'
+                previous.get("kind") == "reminder"
                 and any(
-                    r['id'] == previous.get('taskId')
+                    r["id"] == previous.get("taskId")
                     for r in active_reminders
                 )
             ):
-                target_id = previous['taskId']
+
+                target_id = previous["taskId"]
 
             elif any(
-                r['id'] == previous.get('failedDeleteId')
+                r["id"] == previous.get("failedDeleteId")
                 for r in active_reminders
             ):
-                target_id = previous['failedDeleteId']
+
+                target_id = previous["failedDeleteId"]
 
             elif len(active_reminders) == 1:
-                target_id = active_reminders[0]['id']
+
+                target_id = active_reminders[0]["id"]
 
             else:
+
                 target_id = None
+
+
+        # Find selected reminder
 
         target = next(
             (
                 r for r in active_reminders
-                if r['id'] == target_id
+                if r["id"] == target_id
             ),
             None
         )
 
         if target is None:
 
-            reply = 'Which reminder?'
+            reply = "Which reminder?"
 
         else:
 
             try:
 
-                delete(target['id'])
-                reply = 'Okay, removed.'
+                deleted = delete(target["id"])
+
+                if deleted.get("calendarWarning"):
+
+                    reply = "Removed from VaniSahay."
+
+                else:
+
+                    reply = "Okay, removed."
 
             except HTTPException:
 
-                failed_delete_id = target['id']
-                reply = 'Could not remove reminder. Reconnect Calendar.'
+                failed_delete_id = target["id"]
 
-        kind = 'chat'
+                reply = "Could not remove reminder."
 
-    # Create to-do or reminder
+        kind = "chat"
 
-    if kind in ('todo', 'reminder'):
+
+    # ==================================================
+    # CREATE TO-DO OR REMINDER
+    # ==================================================
+
+    if kind in ("todo", "reminder"):
 
         if not result.text.strip():
+
             raise HTTPException(
                 502,
-                'Gemini returned an empty task'
+                "Gemini returned an empty task"
             )
 
         task = {
-            'id': uid(),
-            'text': result.text.strip(),
-            'source': source,
-            'createdAt': stamp.isoformat(),
-            'completed': False
+            "id": uid(),
+            "text": result.text.strip(),
+            "source": source,
+            "createdAt": stamp.isoformat(),
+            "completed": False
         }
 
-        # Process reminder date and time
 
-        if kind == 'reminder':
+        # ==================================================
+        # REMINDER DATE AND TIME
+        # ==================================================
+
+        if kind == "reminder":
 
             try:
 
-                day = date.fromisoformat(result.date or '')
+                day = date.fromisoformat(
+                    result.date or ""
+                )
 
                 date_only = result.time is None
 
@@ -275,11 +382,20 @@ def process(
                     stamp.tzinfo
                 )
 
-                if date_only and result.timing == 'before':
+                # Date-only "before" reminders
+
+                if (
+                    date_only
+                    and result.timing == "before"
+                ):
+
                     when -= timedelta(days=1)
 
+                # Reject past reminder times
+
                 if when <= stamp:
-                    raise ValueError('Past reminder')
+
+                    raise ValueError("Past reminder")
 
                 task.update(
                     remindAt=when.isoformat(),
@@ -290,163 +406,237 @@ def process(
 
                 if (
                     date_only
-                    and result.timing in ('before', 'by')
+                    and result.timing in ("before", "by")
                 ):
-                    task['text'] += (
-                        f' {result.timing} '
-                        f'{day.strftime("%d %b")}'
+
+                    task["text"] += (
+                        f" {result.timing} "
+                        f"{day.strftime('%d %b')}"
                     )
 
             except ValueError:
 
-                kind = 'chat'
-                task = None
-                reply = 'What date or time?'
+                kind = "chat"
 
-            # Synchronize with Google Calendar
+                task = None
+
+                reply = "What date or time?"
+
+
+            # ==================================================
+            # OPTIONAL GOOGLE CALENDAR SYNCHRONIZATION
+            # ==================================================
 
             if task:
 
-                try:
+                task["calendarSynced"] = False
 
-                    task['calendarEventId'] = calendar.add(
-                        task,
-                        when,
-                        date_only
-                    )
+                if (
+                    CALENDAR_ENABLED
+                    and calendar.TOKEN.exists()
+                ):
 
-                except Exception:
+                    try:
 
-                    task = None
-                    kind = 'chat'
+                        task["calendarEventId"] = calendar.add(
+                            task,
+                            when,
+                            date_only
+                        )
 
-                    reply = (
-                        'Calendar not synced. '
-                        'Reconnect and retry.'
-                    )
+                        task["calendarSynced"] = True
+
+                    except Exception as e:
+
+                        print(
+                            f"Calendar sync failed: "
+                            f"{type(e).__name__}",
+                            flush=True
+                        )
+
+                        task["calendarSynced"] = False
+
+                # IMPORTANT:
+                # Do not discard the reminder if
+                # Google Calendar is disconnected.
+
 
         if task:
-            reply = 'Okay, added.'
 
-    # Store clarification as chat
+            reply = "Okay, added."
 
-    if kind == 'clarify':
-        kind = 'chat'
 
-    # Save chat history
+    # ==================================================
+    # CLARIFICATION
+    # ==================================================
+
+    if kind == "clarify":
+
+        kind = "chat"
+
+
+    # ==================================================
+    # SAVE CHAT HISTORY
+    # ==================================================
 
     entry = {
-        'id': uid(),
-        'text': result.transcript or text,
-        'source': source,
-        'kind': kind,
-        'createdAt': stamp.isoformat(),
-        'reply': reply
+        "id": uid(),
+        "text": result.transcript or text,
+        "source": source,
+        "kind": kind,
+        "createdAt": stamp.isoformat(),
+        "reply": reply
     }
 
     if task:
-        entry['taskId'] = task['id']
+
+        entry["taskId"] = task["id"]
 
     if failed_delete_id:
-        entry['failedDeleteId'] = failed_delete_id
 
-    if task and 'remindAt' in task:
-        entry['remindAt'] = task['remindAt']
+        entry["failedDeleteId"] = failed_delete_id
+
+    if task and "remindAt" in task:
+
+        entry["remindAt"] = task["remindAt"]
+
+
+    # Save to SQLite
 
     with db() as con:
 
         if task:
+
             save(con, kind, task)
 
-        save(con, 'history', entry)
+        save(con, "history", entry)
+
 
     return {
-        'kind': kind,
-        'reply': reply,
-        'task': task,
-        'history': entry
+        "kind": kind,
+        "reply": reply,
+        "task": task,
+        "history": entry
     }
 
 
-# Task completion model
+# ==================================================
+# TASK COMPLETION
+# ==================================================
 
 class Update(BaseModel):
+
     completed: bool
 
 
-# Mark task completed
-
-@app.patch('/api/tasks/{id}')
+@app.patch("/api/tasks/{id}")
 def update(id: str, body: Update):
 
-    for category in ('todo', 'reminder'):
+    for category in ("todo", "reminder"):
 
         for item in items(category):
 
-            if item['id'] == id:
+            if item["id"] == id:
 
-                item['completed'] = body.completed
+                item["completed"] = body.completed
 
                 with db() as con:
+
                     save(con, category, item)
 
                 return item
 
-    raise HTTPException(404, 'Task not found')
+    raise HTTPException(
+        404,
+        "Task not found"
+    )
 
 
-# Delete task and Google Calendar event
+# ==================================================
+# DELETE TASK OR REMINDER
+# ==================================================
 
-@app.delete('/api/tasks/{id}')
+@app.delete("/api/tasks/{id}")
 def delete(id: str):
 
-    for category in ('todo', 'reminder'):
+    for category in ("todo", "reminder"):
 
         for item in items(category):
 
-            if item['id'] == id:
+            if item["id"] == id:
 
-                # Delete associated Google Calendar event
+                calendar_warning = None
 
-                if item.get('calendarEventId'):
+                # Delete Calendar event if available
 
-                    try:
+                if item.get("calendarEventId"):
 
-                        calendar.remove(
-                            item['calendarEventId']
+                    if (
+                        CALENDAR_ENABLED
+                        and calendar.TOKEN.exists()
+                    ):
+
+                        try:
+
+                            calendar.remove(
+                                item["calendarEventId"]
+                            )
+
+                        except Exception as e:
+
+                            print(
+                                f"Calendar deletion failed: "
+                                f"{type(e).__name__}",
+                                flush=True
+                            )
+
+                            calendar_warning = (
+                                "Google Calendar event "
+                                "may still exist"
+                            )
+
+                    else:
+
+                        calendar_warning = (
+                            "Google Calendar event "
+                            "may still exist"
                         )
 
-                    except Exception:
 
-                        raise HTTPException(
-                            502,
-                            'Calendar deletion failed; reconnect'
-                        )
-
-                # Delete from SQLite database
+                # Local deletion works independently
+                # of Google Calendar.
 
                 with db() as con:
 
                     con.execute(
-                        'DELETE FROM records WHERE id=?',
+                        "DELETE FROM records WHERE id=?",
                         (id,)
                     )
 
-                return {'ok': True}
+                return {
+                    "ok": True,
+                    "calendarWarning": calendar_warning
+                }
 
-    raise HTTPException(404, 'Task not found')
+    raise HTTPException(
+        404,
+        "Task not found"
+    )
 
 
-# Delete chat entry
+# ==================================================
+# DELETE CHAT HISTORY
+# ==================================================
 
-@app.delete('/api/chats/{id}')
+@app.delete("/api/chats/{id}")
 def delete_chat(id: str):
 
     with db() as con:
 
         con.execute(
-            'DELETE FROM records WHERE id=? AND category=?',
-            (id, 'history')
+            "DELETE FROM records "
+            "WHERE id=? AND category=?",
+            (id, "history")
         )
 
-    return {'ok': True}
+    return {"ok": True}
